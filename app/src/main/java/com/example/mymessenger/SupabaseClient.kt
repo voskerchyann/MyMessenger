@@ -6,6 +6,8 @@ import io.github.jan.supabase.postgrest.Postgrest
 import io.github.jan.supabase.realtime.Realtime
 import io.github.jan.supabase.storage.Storage
 
+import io.ktor.client.engine.okhttp.OkHttp
+
 object SupabaseClient {
 
     private const val SUPABASE_URL = "https://bxhhsbzucrueglifppek.supabase.co"
@@ -15,6 +17,7 @@ object SupabaseClient {
         supabaseUrl = SUPABASE_URL,
         supabaseKey = SUPABASE_KEY
     ) {
+        httpEngine = OkHttp.create()
         install(Auth)
         install(Postgrest)
         install(Realtime)

@@ -65,6 +65,14 @@ class ChatActivity : AppCompatActivity() {
         val sortDate: String
     )
 
+    private data class GroupChat(
+        val id: String,
+        val name: String,
+        val lastMessage: String,
+        val unreadCount: Int,
+        val sortDate: String
+    )
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_chat)
@@ -133,14 +141,21 @@ class ChatActivity : AppCompatActivity() {
             try {
                 channel.postgresChangeFlow<PostgresAction.Insert>(schema = "public") {
                     table = "messages"
-                }.onEach { loadChats() }.launchIn(this)
+                }.onEach {
+                    loadChats()
+                    loadGroups()
+                }.launchIn(this)
 
                 channel.postgresChangeFlow<PostgresAction.Insert>(schema = "public") {
                     table = "message_reads"
-                }.onEach { loadChats() }.launchIn(this)
+                }.onEach {
+                    loadChats()
+                    loadGroups()
+                }.launchIn(this)
 
                 channel.subscribe(blockUntilSubscribed = true)
                 loadChats()
+                loadGroups()
                 awaitCancellation()
             } catch (e: CancellationException) {
                 throw e
@@ -484,7 +499,14 @@ class ChatActivity : AppCompatActivity() {
                     .select { filter { eq("user_id", userId) } }
                     .decodeList<JsonObject>()
 
-                val groups = mutableListOf<Pair<String, String>>()
+                val readIds = SupabaseClient.client
+                    .from("message_reads")
+                    .select { filter { eq("user_id", userId) } }
+                    .decodeList<JsonObject>()
+                    .mapNotNull { it.text("message_id") }
+                    .toSet()
+
+                val groups = mutableListOf<GroupChat>()
 
                 for (membership in memberships) {
                     val id = membership.text("conversation_id") ?: continue
@@ -497,22 +519,49 @@ class ChatActivity : AppCompatActivity() {
 
                     if (conversation.text("type") != "group") continue
 
-                    groups.add(id to (conversation.text("title") ?: "Group"))
+                    val title = conversation.text("title") ?: "Group"
+
+                    val messages = SupabaseClient.client
+                        .from("messages")
+                        .select { filter { eq("conversation_id", id) } }
+                        .decodeList<JsonObject>()
+
+                    val lastMessage = messages.maxByOrNull { it.text("created_at") ?: "" }
+
+                    val unreadCount = messages.count {
+                        val messageId = it.text("id")
+                        it.text("sender_id") != userId &&
+                                messageId != null &&
+                                messageId !in readIds
+                    }
+
+                    groups.add(
+                        GroupChat(
+                            id,
+                            title,
+                            lastMessage?.text("content") ?: "No messages yet",
+                            unreadCount,
+                            lastMessage?.text("created_at")
+                                ?: conversation.text("created_at")
+                                ?: ""
+                        )
+                    )
                 }
 
-                showGroups(groups)
+                showGroups(groups.sortedByDescending { it.sortDate })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                showToast(e.message ?: "Could not load groups")
+                txtNoGroups.text = e.message ?: "Could not load groups"
+                txtNoGroups.visibility = View.VISIBLE
             }
         }
     }
 
-    private fun showGroups(groups: List<Pair<String, String>>) {
+    private fun showGroups(groups: List<GroupChat>) {
         groupsContainer.removeAllViews()
 
-        for ((groupId, groupName) in groups) {
+        for (group in groups) {
             val groupLayout = LinearLayout(this)
             groupLayout.orientation = LinearLayout.HORIZONTAL
             groupLayout.gravity = Gravity.CENTER_VERTICAL
@@ -522,18 +571,43 @@ class ChatActivity : AppCompatActivity() {
             val icon = TextView(this)
             icon.text = "👥"
             icon.textSize = 24f
+            icon.setPadding(0, 0, 15, 0)
 
-            val name = TextView(this)
-            name.text = groupName
-            name.textSize = 17f
-            name.setTextColor(Color.rgb(23, 35, 61))
-            name.setPadding(15, 0, 0, 0)
+            val textLayout = LinearLayout(this)
+            textLayout.orientation = LinearLayout.VERTICAL
+
+            val nameText = TextView(this)
+            nameText.text = group.name
+            nameText.textSize = 17f
+            nameText.setTextColor(Color.rgb(23, 35, 61))
+
+            val messageText = TextView(this)
+            messageText.text = group.lastMessage
+            messageText.textSize = 14f
+            messageText.setTextColor(Color.GRAY)
+
+            textLayout.addView(nameText)
+            textLayout.addView(messageText)
 
             groupLayout.addView(icon)
-            groupLayout.addView(name)
+            groupLayout.addView(
+                textLayout,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+
+            if (group.unreadCount > 0) {
+                val unreadText = TextView(this)
+                unreadText.text = group.unreadCount.toString()
+                unreadText.textSize = 13f
+                unreadText.setTextColor(Color.WHITE)
+                unreadText.gravity = Gravity.CENTER
+                unreadText.setPadding(12, 6, 12, 6)
+                unreadText.setBackgroundColor(Color.rgb(40, 167, 69))
+                groupLayout.addView(unreadText)
+            }
 
             groupsContainer.addView(groupLayout, rowParams(10))
-            groupLayout.setOnClickListener { openChat(groupId, groupName) }
+            groupLayout.setOnClickListener { openChat(group.id, group.name) }
         }
 
         txtNoGroups.visibility = if (groups.isEmpty()) View.VISIBLE else View.GONE

@@ -27,10 +27,13 @@ import io.github.jan.supabase.realtime.channel
 import io.github.jan.supabase.realtime.postgresChangeFlow
 import io.github.jan.supabase.realtime.realtime
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -404,38 +407,36 @@ class MessageActivity : AppCompatActivity() {
 
     private fun startRealtime() {
         lifecycleScope.launch {
+            val channel = SupabaseClient.client.channel("messages-$conversationId")
+            realtimeChannel = channel
             try {
-                val channel = SupabaseClient.client.channel("messages-$conversationId")
-                realtimeChannel = channel
-
-                val messageFlow = channel.postgresChangeFlow<PostgresAction.Insert>(schema = "public") {
+                channel.postgresChangeFlow<PostgresAction.Insert>(schema = "public") {
                     table = "messages"
-                }
-                val readFlow = channel.postgresChangeFlow<PostgresAction.Insert>(schema = "public") {
-                    table = "message_reads"
-                }
-
-                this@MessageActivity.lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    messageFlow.collect { action ->
-                        val eventConvId = action.record.text("conversation_id")
-                        if (eventConvId == conversationId) {
-                            loadMessages()
-                        }
-                    }
-                }
-
-                this@MessageActivity.lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    readFlow.collect {
+                }.onEach { action ->
+                    val eventConvId = action.record.text("conversation_id")
+                    if (eventConvId == null || eventConvId == conversationId) {
                         loadMessages()
                     }
-                }
+                }.launchIn(this)
 
-                channel.subscribe()
+                channel.postgresChangeFlow<PostgresAction.Insert>(schema = "public") {
+                    table = "message_reads"
+                }.onEach {
+                    loadMessages()
+                }.launchIn(this)
+
+                channel.subscribe(blockUntilSubscribed = true)
+                loadMessages()
+                awaitCancellation()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e("CHAT_REALTIME", "Realtime connection failed", e)
                 toast(e.message ?: "Realtime connection failed")
+            } finally {
+                withContext(NonCancellable) {
+                    SupabaseClient.client.realtime.removeChannel(channel)
+                }
             }
         }
     }
@@ -557,18 +558,7 @@ class MessageActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        val channel = realtimeChannel
         realtimeChannel = null
-
-        if (channel != null) {
-            MainScope().launch {
-                try {
-                    SupabaseClient.client.realtime.removeChannel(channel)
-                } catch (e: Exception) {
-                    Log.e("CHAT_REALTIME", "Could not remove channel", e)
-                }
-            }
-        }
         super.onDestroy()
     }
 
